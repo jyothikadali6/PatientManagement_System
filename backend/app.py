@@ -25,6 +25,7 @@ def get_db():
 
 
 def init_db():
+    DATABASE.parent.mkdir(parents=True, exist_ok=True)
     with get_db() as connection:
         connection.execute(
             """
