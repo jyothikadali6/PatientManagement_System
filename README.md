@@ -6,7 +6,7 @@ A responsive patient admission management app built for a full-stack developer i
 
 - Frontend: React.js, Vite
 - Backend: Python, Flask
-- Database: SQLite
+- Database: SQLite locally; PostgreSQL when `DATABASE_URL` is configured
 
 ## Features
 
@@ -30,6 +30,8 @@ py app.py
 ```
 
 The API runs at `http://127.0.0.1:5000`.
+
+The backend uses a local SQLite database by default. For deployment, set `DATABASE_URL` to a PostgreSQL connection string; the database table is created automatically at startup.
 
 ### Frontend
 

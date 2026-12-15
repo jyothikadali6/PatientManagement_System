@@ -1,13 +1,42 @@
 import os
-import sqlite3
 from datetime import date
 from pathlib import Path
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from sqlalchemy import Column, Integer, MetaData, String, Table, URL, create_engine, delete, insert, select, update
 
 APP_DIR = Path(__file__).resolve().parent
-DATABASE = Path(os.environ.get("DATABASE_PATH", APP_DIR / "patients.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL")
+
+if DATABASE_URL:
+    if DATABASE_URL.startswith("postgres://"):
+        DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+    elif DATABASE_URL.startswith("postgresql://"):
+        DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+else:
+    DATABASE = Path(os.environ.get("DATABASE_PATH", APP_DIR / "patients.db"))
+    DATABASE.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(
+        URL.create("sqlite", database=str(DATABASE)),
+        connect_args={"check_same_thread": False},
+    )
+
+metadata = MetaData()
+patients = Table(
+    "patients",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("name", String, nullable=False),
+    Column("age", Integer, nullable=False),
+    Column("gender", String, nullable=False),
+    Column("ward", String, nullable=False),
+    Column("department", String, nullable=False),
+    Column("doctor", String, nullable=False),
+    Column("admission_date", String, nullable=False),
+    Column("status", String, nullable=False, default="Admitted"),
+)
 
 GENDERS = {"Female", "Male", "Other"}
 WARDS = {"General", "ICU", "Emergency", "Pediatrics", "Maternity"}
@@ -18,30 +47,8 @@ app = Flask(__name__)
 CORS(app)
 
 
-def get_db():
-    connection = sqlite3.connect(DATABASE)
-    connection.row_factory = sqlite3.Row
-    return connection
-
-
 def init_db():
-    DATABASE.parent.mkdir(parents=True, exist_ok=True)
-    with get_db() as connection:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS patients (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                age INTEGER NOT NULL,
-                gender TEXT NOT NULL,
-                ward TEXT NOT NULL,
-                department TEXT NOT NULL,
-                doctor TEXT NOT NULL,
-                admission_date TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'Admitted'
-            )
-            """
-        )
+    metadata.create_all(engine)
 
 
 def patient_row(row):
@@ -128,33 +135,24 @@ def options():
 
 @app.get("/api/patients")
 def list_patients():
+    statement = select(patients)
     search = request.args.get("search", "").strip()
     ward = request.args.get("ward", "").strip()
     department = request.args.get("department", "").strip()
     doctor = request.args.get("doctor", "").strip()
 
-    clauses = []
-    parameters = []
     if search:
-        clauses.append("name LIKE ?")
-        parameters.append(f"%{search}%")
+        statement = statement.where(patients.c.name.ilike(f"%{search}%"))
     if ward:
-        clauses.append("ward = ?")
-        parameters.append(ward)
+        statement = statement.where(patients.c.ward == ward)
     if department:
-        clauses.append("department = ?")
-        parameters.append(department)
+        statement = statement.where(patients.c.department == department)
     if doctor:
-        clauses.append("doctor = ?")
-        parameters.append(doctor)
+        statement = statement.where(patients.c.doctor == doctor)
+    statement = statement.order_by(patients.c.id.desc())
 
-    query = "SELECT * FROM patients"
-    if clauses:
-        query += " WHERE " + " AND ".join(clauses)
-    query += " ORDER BY id DESC"
-
-    with get_db() as connection:
-        rows = connection.execute(query, parameters).fetchall()
+    with engine.connect() as connection:
+        rows = connection.execute(statement).mappings().all()
     return jsonify([patient_row(row) for row in rows])
 
 
@@ -165,31 +163,32 @@ def create_patient():
     if validation_error:
         return jsonify(validation_error), 400
 
-    with get_db() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO patients
-            (name, age, gender, ward, department, doctor, admission_date, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'Admitted')
-            """,
-            (
-                data["name"].strip(),
-                int(float(data["age"])),
-                data["gender"],
-                data["ward"],
-                data["department"],
-                data["doctor"],
-                data["admission_date"],
-            ),
+    with engine.begin() as connection:
+        result = connection.execute(
+            insert(patients).values(
+                name=data["name"].strip(),
+                age=int(float(data["age"])),
+                gender=data["gender"],
+                ward=data["ward"],
+                department=data["department"],
+                doctor=data["doctor"],
+                admission_date=data["admission_date"],
+                status="Admitted",
+            )
         )
-        row = connection.execute("SELECT * FROM patients WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        patient_id = result.inserted_primary_key[0]
+        row = connection.execute(
+            select(patients).where(patients.c.id == patient_id)
+        ).mappings().one()
     return jsonify(patient_row(row)), 201
 
 
 @app.get("/api/patients/<int:patient_id>")
 def get_patient(patient_id):
-    with get_db() as connection:
-        row = connection.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+    with engine.connect() as connection:
+        row = connection.execute(
+            select(patients).where(patients.c.id == patient_id)
+        ).mappings().first()
     if row is None:
         return jsonify({"error": "Patient not found."}), 404
     return jsonify(patient_row(row))
@@ -202,47 +201,57 @@ def update_patient(patient_id):
     if validation_error:
         return jsonify(validation_error), 400
 
-    with get_db() as connection:
-        existing = connection.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+    with engine.begin() as connection:
+        existing = connection.execute(
+            select(patients.c.id).where(patients.c.id == patient_id)
+        ).first()
         if existing is None:
             return jsonify({"error": "Patient not found."}), 404
         connection.execute(
-            """
-            UPDATE patients
-            SET name = ?, age = ?, gender = ?, ward = ?, department = ?, doctor = ?, admission_date = ?
-            WHERE id = ?
-            """,
-            (
-                data["name"].strip(),
-                int(float(data["age"])),
-                data["gender"],
-                data["ward"],
-                data["department"],
-                data["doctor"],
-                data["admission_date"],
-                patient_id,
-            ),
+            update(patients)
+            .where(patients.c.id == patient_id)
+            .values(
+                name=data["name"].strip(),
+                age=int(float(data["age"])),
+                gender=data["gender"],
+                ward=data["ward"],
+                department=data["department"],
+                doctor=data["doctor"],
+                admission_date=data["admission_date"],
+            )
         )
-        row = connection.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+        row = connection.execute(
+            select(patients).where(patients.c.id == patient_id)
+        ).mappings().one()
     return jsonify(patient_row(row))
 
 
 @app.patch("/api/patients/<int:patient_id>/discharge")
 def discharge_patient(patient_id):
-    with get_db() as connection:
-        existing = connection.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+    with engine.begin() as connection:
+        existing = connection.execute(
+            select(patients.c.id).where(patients.c.id == patient_id)
+        ).first()
         if existing is None:
             return jsonify({"error": "Patient not found."}), 404
-        connection.execute("UPDATE patients SET status = 'Discharged' WHERE id = ?", (patient_id,))
-        row = connection.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+        connection.execute(
+            update(patients)
+            .where(patients.c.id == patient_id)
+            .values(status="Discharged")
+        )
+        row = connection.execute(
+            select(patients).where(patients.c.id == patient_id)
+        ).mappings().one()
     return jsonify(patient_row(row))
 
 
 @app.delete("/api/patients/<int:patient_id>")
 def delete_patient(patient_id):
-    with get_db() as connection:
-        cursor = connection.execute("DELETE FROM patients WHERE id = ?", (patient_id,))
-    if cursor.rowcount == 0:
+    with engine.begin() as connection:
+        result = connection.execute(
+            delete(patients).where(patients.c.id == patient_id)
+        )
+    if result.rowcount == 0:
         return jsonify({"error": "Patient not found."}), 404
     return "", 204
 
