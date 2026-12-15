@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from datetime import date
 from pathlib import Path
@@ -6,7 +7,7 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 APP_DIR = Path(__file__).resolve().parent
-DATABASE = APP_DIR / "patients.db"
+DATABASE = Path(os.environ.get("DATABASE_PATH", APP_DIR / "patients.db"))
 
 GENDERS = {"Female", "Male", "Other"}
 WARDS = {"General", "ICU", "Emergency", "Pediatrics", "Maternity"}
